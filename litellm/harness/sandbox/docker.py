@@ -108,11 +108,20 @@ class DockerSandbox:
     ) -> tuple[int, bytes, bytes]:
         """Run `docker <args>` to completion; returns (exit_code, stdout, stderr)."""
         handle = await self._spawn(args)
+        self._processes.add(handle)
         try:
             return await asyncio.wait_for(_communicate(handle, input), timeout)
         except asyncio.TimeoutError:
             await handle.kill()
             raise SandboxError(f"docker {args[0]} timed out after {timeout}s")
+        except BaseException:
+            # A cancelled caller must not leave the docker CLI running behind it.
+            await handle.kill()
+            raise
+        finally:
+            # A second cancel can interrupt kill(); keep the handle then, so close() finishes the job.
+            if handle.returncode is not None:
+                self._processes.discard(handle)
 
     def run_args(
         self,

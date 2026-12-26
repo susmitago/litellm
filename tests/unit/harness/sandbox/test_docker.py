@@ -1,4 +1,5 @@
 import asyncio
+import os
 import shutil
 from typing import Optional
 
@@ -194,3 +195,72 @@ async def test_missing_docker_binary(monkeypatch):
 
 def test_parse_sha256sum_ignores_junk():
     assert parse_sha256sum("garbage\n\n") == {}
+
+
+_BLOCKING_DOCKER = """#!/bin/sh
+case "$1" in
+  run) echo cid123 ;;
+  exec) echo $$ > "$PID_FILE"; exec sleep 60 ;;
+esac
+"""
+
+
+@pytest.fixture
+def docker_cli(tmp_path, monkeypatch):
+    """A real `docker` process on PATH whose `exec` blocks; returns the file it writes its pid to."""
+    cli = tmp_path / "docker"
+    cli.write_text(_BLOCKING_DOCKER)
+    cli.chmod(0o755)
+    pid_file = tmp_path / "pid"
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("PID_FILE", str(pid_file))
+    return pid_file
+
+
+async def _pid_from(pid_file) -> int:
+    for _ in range(500):
+        if pid_file.exists() and (text := pid_file.read_text().strip()):
+            return int(text)
+        await asyncio.sleep(0.01)
+    raise AssertionError("docker exec never started")
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda box: box.read("/f"),
+        lambda box: box.write("/f", b"data"),
+        lambda box: box.which("python"),
+        lambda box: box.tempdir(),
+        lambda box: box.snapshot(),
+    ],
+    ids=["read", "write", "which", "tempdir", "snapshot"],
+)
+async def test_cancelled_operation_kills_its_docker_process(docker_cli, operation):
+    box = sandbox.docker("img")
+    task = asyncio.create_task(operation(box))
+    pid = await _pid_from(docker_cli)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not _is_running(pid)
+    assert box._processes == set()
+    await box.close()
+
+
+async def test_close_kills_an_operation_still_in_flight(docker_cli):
+    box = sandbox.docker("img")
+    task = asyncio.create_task(box.read("/f"))
+    pid = await _pid_from(docker_cli)
+    await box.close()
+    assert not _is_running(pid)
+    with pytest.raises(SandboxError, match="could not read"):
+        await task
